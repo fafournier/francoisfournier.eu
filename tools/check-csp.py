@@ -13,6 +13,11 @@ copie — et refuse ce qu'elle refuserait :
   default-src 'self'  → aucune origine tierce dans src= ou href= de ressource
   connect-src         → la balise de mesure vise bien un hôte autorisé
 
+Et il refuse la politique elle-même si script-src porte autre chose que
+'self'. Sans ça, une CSP desserrée se validait toute seule : le contrôle
+compare les pages à la politique déployée, donc ouvrir la politique faisait
+taire le contrôle au lieu de le déclencher.
+
 style-src porte 'unsafe-inline' à dessein (mermaid écrit dans le SVG qu'il
 génère) : les styles en ligne ne sont donc pas signalés.
 
@@ -79,6 +84,28 @@ def directives(csp: str) -> dict[str, set[str]]:
     return table
 
 
+def script_src_ouvert(table: dict[str, set[str]]) -> set[str]:
+    """Ce que script-src autorise au-delà de 'self'.
+
+    Rien ne contrôlait la CSP elle-même : check-csp vérifiait les pages
+    *contre* la politique déployée, ce qui est son rôle, mais une politique
+    desserrée se validait donc elle-même. Une page chargeant un script
+    distant passait sans un mot dès lors que la CSP l'autorisait.
+
+    C'est arrivé sur mayetsoft.fr, où script-src a porté l'hôte de la
+    mesure d'audience pendant des semaines. La règle existait, elle était
+    écrite, et aucun outil ne la tenait.
+
+    L'ancienne garde cherchait la sous-chaîne « script-src 'self' » dans la
+    politique entière : « script-src 'self' https://exemple.fr » la
+    contient, et passait.
+    """
+    valeurs = table.get("script-src")
+    if valeurs is None:
+        valeurs = table.get("default-src") or set()
+    return {v for v in valeurs if v != "'self'"}
+
+
 def hotes(table: dict[str, set[str]], directive: str) -> set[str]:
     """Les origines qu'une directive autorise, repli sur default-src."""
     valeurs = table.get(directive) or table.get("default-src") or set()
@@ -87,11 +114,24 @@ def hotes(table: dict[str, set[str]], directive: str) -> set[str]:
 
 def main() -> None:
     csp = csp_deployee()
-    if "script-src 'self'" not in csp:
-        sys.exit("check-csp attend script-src 'self' — la CSP a changé, "
-                 "ce contrôle doit être relu avant d'être cru.")
-
     table = directives(csp)
+
+    trop = script_src_ouvert(table)
+    if trop:
+        sys.exit(
+            f"{HTACCESS} : script-src autorise {' '.join(sorted(trop))}.\n\n"
+            "La règle est script-src 'self', sans exception. Elle tient parce "
+            "que rien n'est chargé de l'extérieur : une seule entrée en plus "
+            "et ce n'est plus vrai.\n\n"
+            "Si c'est l'hôte de la mesure d'audience, il va dans connect-src "
+            "et là seulement. script-src laisse entrer du code, connect-src "
+            "laisse sortir une balise — ce sont deux permissions distinctes. "
+            "Servir le script depuis ce site est ce qui permet de garder "
+            "script-src fermé.\n\n"
+            "Si l'ouverture est voulue, c'est une décision qui se discute, "
+            "pas un réglage : relire ce contrôle avant de l'assouplir."
+        )
+
     autorises = hotes(table, "script-src") | hotes(table, "img-src")
     balise_ok = hotes(table, "connect-src")
     pages = sorted(RACINE.rglob("*.html"))
